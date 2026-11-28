@@ -42,6 +42,7 @@ measured yet. Phase 0 measures it.
   - A device may still stop on its own (2026-11-26 04:32 the owner's iPhone paused right after a park). `park` reads the player for 5 s after the clear and, if it was playing before and reads paused after, prints `!!! PLAYBACK STOPPED` and exits 1. It never sends play or resume.
 - **Never lose a queue.** `park` removes queued songs only after the snapshot file is on disk and the new playlist has been read back with the expected item count.
   - *Proof:* fault-injection test: playlist read-back returns a short count, then the queue is unchanged and the exit code is non-zero.
+  - `set_queue` replaces the whole list, so `park` clears only when the visible queue is shorter than the read cap AND the read shows a non-queued entry after the last queued song (proof the queue ends inside the read). Otherwise it removes nothing and exits 1, keeping the snapshot and playlist. The cap was measured on one device; a read of nothing but queued songs may be cut off on another. *Proof:* `tests/test_r35_findings.py` (80- and 50-entry windows).
 - **The login cookie stays out of the repo, the logs, argv and stdout.**
   - *Proof:* test greps captured output and the snapshot files for the cookie value of a fake session; `git grep sp_dc` finds only variable names.
 - **A private API change fails loud.** Any `SpotAPIError`, or a state that lacks a field the tool needs, exits non-zero naming the stage. No partial clear.
@@ -112,6 +113,14 @@ committed. The tool asserts the installed version equals the pin at start.
   - MEASURED 2026-11-25 (Mac desktop app): a state read shows at most 80 `next_tracks` entries,
     queued songs first. `probe --seed 60` showed 60 queued; `--seed 120` showed `queue=80` and no
     context, and the 81st add landed unseen. `SpotifyBackend.queue_cap = 80`.
+  - Not measured on other devices (iPhone, cast speakers, web player). `park` therefore also
+    requires a non-queued entry after the last queued one before it clears. Cost: when nothing of
+    the context follows the queued songs (last song of an album, repeat off) park refuses (exit 1,
+    snapshot and playlist kept). How often that refuses a clear that was safe is not measured.
+- Restore's `set_queue` right after play/pause got HTTP 403 once on the 2026-11-28 bench; the same
+  restore passed a minute later. `restore` retries the set-queue step once, only on HTTP 403, after
+  2 s, rebuilt from a fresh state read; it never resends play. What the 403 is, and whether 2 s is
+  enough, is not measured (spotapi keeps the status, not the body).
 - Connect commands must be sent FROM this tool's own controller id: spotapi 2.1.0 defaults the
   source to the active device, and Spotify then answers HTTP 200 with an ack_id but never applies
   the command (measured on the owner's iPhone and on the Mac desktop app, 2026-11-25).
