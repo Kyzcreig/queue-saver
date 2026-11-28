@@ -73,6 +73,19 @@ def queued(st: PlayerState) -> list[PlaybackTrack]:
     return [t for t in st.next_tracks if t.provider == "queue"]
 
 
+def queue_end_visible(st: PlayerState) -> bool:
+    """The read shows the END of the queue: some non-queue entry comes after the last queued one.
+
+    A state read lists queued songs first, then the context, inside one window (80 entries on the
+    Mac desktop app, 2026-11-25; at 120 queued it showed 80 queued and no context). A window that
+    holds nothing but queued songs may be cut off, whatever its length, so its end is not proof
+    that the queue ends there. Nothing queued: trivially True.
+    """
+    nt = list(st.next_tracks)
+    last = max((i for i, t in enumerate(nt) if t.provider == "queue"), default=-1)
+    return last == -1 or any(t.provider != "queue" for t in nt[last + 1:])
+
+
 def describe(st: PlayerState, raw: dict, out: Out) -> None:
     from .state import device_name
 
@@ -207,12 +220,15 @@ async def park(sp: Any, out: Out, *, version: str, queued_only: bool = False,
     raw, st = await read_state(sp)
     keep = [t for t in st.next_tracks if not (t.provider == "queue" and t.uid in parked_uids)]
     # set_queue replaces the WHOLE queue, so an entry hidden past the read cap would be deleted
-    # unsaved. Clear only when the visible queue is shorter than a known cap.
+    # unsaved. Clear only when the visible queue is shorter than a known cap AND the read shows
+    # where the queue ends (see queue_end_visible): the cap was measured on one device only.
     cap = sp.queue_cap
-    if len(keep) != len(st.next_tracks) and (cap is None or len(queued(st)) >= cap):
+    if len(keep) != len(st.next_tracks) and (cap is None or len(queued(st)) >= cap
+                                             or not queue_end_visible(st)):
+        why = (f"read cap {cap if cap is not None else 'unknown'}" if cap is None or
+               len(queued(st)) >= cap else "no song after the queued ones was shown")
         out(f"clear queued: nothing removed; the queue may be longer than what Spotify showed "
-            f"({len(queued(st))} visible, read cap {cap if cap is not None else 'unknown'}). "
-            "Snapshot and playlist are kept.")
+            f"({len(queued(st))} visible, {why}). Snapshot and playlist are kept.")
         return 1
     paused: list[str] = []
     if len(keep) != len(st.next_tracks):
@@ -261,6 +277,17 @@ async def watch_playback(sp: Any) -> list[str]:
 
 
 # ---------------------------------------------------------------------------- restore
+# restore's set_queue: one more try after an HTTP 403 (refused, so nothing was applied).
+SET_QUEUE_RETRIES = 1
+SET_QUEUE_RETRY_S = 2.0
+REFUSED_STATUS = {403}
+
+
+def _refused(e: BaseException | None) -> bool:
+    status = getattr(e, "status_code", None)
+    return type(e).__name__ == "HTTPError" and status in REFUSED_STATUS
+
+
 async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | None = None,
                   position_tolerance_ms: int = 5000) -> int:
     with stage("load snapshot"):
@@ -339,20 +366,34 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
             await sp.repeat(snap.repeat)
 
     want = [i.uri for i in snap.queued if is_real_track(i.uri)]
-    with stage("set queue"):
-        raw, st = await read_state(sp, need_active=False)
-        context_rest = [t for t in st.next_tracks if t.provider != "queue"]
-        # Never remove a queued song that is not in the snapshot: one live occurrence per saved
-        # song is replaced; the rest (songs queued since the park, local files) stay after them.
-        need = Counter(want)
-        kept = []
-        for t in queued(st):
-            if is_real_track(t.uri) and need[t.uri] > 0:
-                need[t.uri] -= 1
-            else:
-                kept.append(t)
-        if [t.uri for t in queued(st)] != [*want, *(t.uri for t in kept)]:
-            await sp.set_queue([*want, *kept, *context_rest])
+    kept: list[PlaybackTrack] = []
+    for attempt in range(1 + SET_QUEUE_RETRIES):
+        try:
+            with stage("set queue"):
+                # Built from a FRESH read on every attempt: the write replaces the whole list,
+                # so a retry is the same idempotent request against the state as it is now.
+                raw, st = await read_state(sp, need_active=False)
+                context_rest = [t for t in st.next_tracks if t.provider != "queue"]
+                # Never remove a queued song that is not in the snapshot: one live occurrence per
+                # saved song is replaced; the rest (songs queued since the park, local files) stay
+                # after them.
+                need = Counter(want)
+                kept = []
+                for t in queued(st):
+                    if is_real_track(t.uri) and need[t.uri] > 0:
+                        need[t.uri] -= 1
+                    else:
+                        kept.append(t)
+                if [t.uri for t in queued(st)] != [*want, *(t.uri for t in kept)]:
+                    await sp.set_queue([*want, *kept, *context_rest])
+            break
+        except StageError as e:
+            if attempt >= SET_QUEUE_RETRIES or not _refused(e.__cause__):
+                raise
+            # 2026-11-28 bench: the first set_queue right after play/pause got HTTP 403, the same
+            # restore run again a minute later passed. A refused request changed nothing.
+            out(f"note: {e}; retrying once in {SET_QUEUE_RETRY_S:g} s")
+            await asyncio.sleep(SET_QUEUE_RETRY_S)
     extras = [t.uri for t in kept if is_real_track(t.uri)]
 
     got: list[str] = []

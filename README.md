@@ -21,8 +21,12 @@ queue-saver list                      # parked states
   `--queued-only` keeps only songs you queued), reads the playlist back, and only then removes the
   queued songs it saved, in one `set_queue`. `set_queue` replaces the whole queue, so park removes
   nothing (exit 1, snapshot and playlist kept) unless the visible queue is shorter than the read
-  cap. Measured cap: a state read shows at most 80 upcoming entries, queued songs first, so park
-  clears up to 79 queued songs and refuses at 80 or more.
+  cap AND the read shows a non-queued entry after the last queued song (proof the queue ends
+  inside the read). Measured cap (Mac desktop app only): a state read shows at most 80 upcoming
+  entries, queued songs first, so park clears up to 79 queued songs and refuses at 80 or more; on
+  a device with a smaller window, a read of nothing but queued songs is refused too.
+- `restore` sends its `set_queue` once more (from a fresh read) when Spotify answers HTTP 403;
+  any other failure is not retried.
 - That `set_queue` sends back every kept entry exactly as Spotify sent it (provider, uid, metadata)
   and the history (`prev_tracks`) unchanged; the only difference is the removed queued songs. Songs
   queued from a phone (`provider: "context"` + `metadata.is_queued: "true"`) are counted as queued
