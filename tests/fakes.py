@@ -90,7 +90,8 @@ class FakeBackend:
         self.selected = device_id
         self.cluster["active_device_id"] = device_id
 
-    async def play(self, uri: str, *, track: str | None, position_ms: int) -> None:
+    async def play(self, uri: str, *, track: str | None, position_ms: int,
+                   paused: bool = False) -> None:
         self.log.append("play")
         if uri in self.missing_contexts:
             raise HTTPError("context not found", status_code=404)
@@ -103,8 +104,8 @@ class FakeBackend:
         self.ps["context_uri"] = uri
         self.ps["position_as_of_timestamp"] = position_ms
         self.ps.setdefault("duration", 240000)  # a loaded song has a length; position clamps to it
-        self.ps["is_paused"] = False
-        self.ps["is_playing"] = True
+        self.ps["is_paused"] = paused  # a paused start loads the song without playing it
+        self.ps["is_playing"] = not paused
         self.ps["next_tracks"] = [{"uri": u, "uid": f"u{next(self._uid)}", "provider": "context"}
                                   for u in items[start + 1:]]
 

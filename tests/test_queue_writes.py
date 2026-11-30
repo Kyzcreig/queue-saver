@@ -219,9 +219,10 @@ def test_probe_seed_stops_at_the_read_cap_and_restores(cli_env):
     start = [(t.uri, t.uid) for t in fb.state.next_tracks]
     rc, out = run(["probe", "--seed", "25"], fb)
     assert rc == 1
-    assert "seeding stops at the read cap (10 queued visible), not 25" in out
-    assert fb.log.count("add_to_queue") == 7  # 3 already queued
-    assert out.splitlines()[-1] == "seeded 10, visible <25 (10), restored: yes"
+    # r62: without --keep, one below the cap, so the removal's read shows the queue's end
+    assert "seeding stops at 9 queued, one below the read cap (10)" in out
+    assert fb.log.count("add_to_queue") == 6  # 3 already queued
+    assert out.splitlines()[-1] == "seeded 9, visible <25 (9), restored: yes"
     assert [(t.uri, t.uid) for t in fb.state.next_tracks] == start
 
 
