@@ -188,7 +188,7 @@ def test_probe_reports_a_capped_queue():
     fb = FakeBackend(load_cluster("playing.json"), queue_cap=20)
     rc, out, _ = run(["probe", "--seed", "25"], fb)
     assert rc == 1
-    assert "visible <25 (20)" in out
+    assert "visible <25 (19)" in out  # r62: without --keep, seeding stops one below the cap
 
 
 # ---------------------------------------------------------------- Phase 3 restore
@@ -406,9 +406,9 @@ def test_restore_of_an_empty_queue_keeps_songs_queued_since_the_park(state_dir):
     assert run(["park"], FakeBackend(c))[0] == 0
 
     class KeepsQueue(FakeBackend):  # Spotify keeps manually queued songs across play()
-        async def play(self, uri, *, track, position_ms):
+        async def play(self, uri, *, track, position_ms, **kw):
             kept = [t for t in self.ps["next_tracks"] if t.get("provider") == "queue"]
-            await super().play(uri, track=track, position_ms=position_ms)
+            await super().play(uri, track=track, position_ms=position_ms, **kw)
             self.ps["next_tracks"][:0] = kept
 
     fb = KeepsQueue(load_cluster("playing.json"), contexts={CTX: [T(0), T(1), T(2), T(3), T(4)]})
@@ -420,8 +420,8 @@ def test_restore_of_an_empty_queue_keeps_songs_queued_since_the_park(state_dir):
 
 def test_restore_fails_when_the_seek_did_not_take_effect():
     class DeafSeek(FakeBackend):  # loads the song at 0 ms and acknowledges seek without moving
-        async def play(self, uri, *, track, position_ms):
-            await super().play(uri, track=track, position_ms=0)
+        async def play(self, uri, *, track, position_ms, **kw):
+            await super().play(uri, track=track, position_ms=0, **kw)
 
         async def seek(self, position_ms):
             self.log.append("seek")
@@ -608,9 +608,9 @@ LOCAL = "spotify:local:Artist:Album:Song:180"
 
 
 class KeepsQueue(FakeBackend):  # Spotify keeps manually queued songs across play()
-    async def play(self, uri, *, track, position_ms):
+    async def play(self, uri, *, track, position_ms, **kw):
         kept = [t for t in self.ps["next_tracks"] if t.get("provider") == "queue"]
-        await super().play(uri, track=track, position_ms=position_ms)
+        await super().play(uri, track=track, position_ms=position_ms, **kw)
         self.ps["next_tracks"][:0] = kept
 
 

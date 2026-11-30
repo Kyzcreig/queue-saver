@@ -43,6 +43,7 @@ measured yet. Phase 0 measures it.
 - **Never lose a queue.** `park` removes queued songs only after the snapshot file is on disk and the new playlist has been read back with the expected item count.
   - *Proof:* fault-injection test: playlist read-back returns a short count, then the queue is unchanged and the exit code is non-zero.
   - `set_queue` replaces the whole list, so `park` clears only when the visible queue is shorter than the read cap AND the read shows a non-queued entry after the last queued song (proof the queue ends inside the read). Otherwise it removes nothing and exits 1, keeping the snapshot and playlist. The cap was measured on one device; a read of nothing but queued songs may be cut off on another. *Proof:* `tests/test_r35_findings.py` (80- and 50-entry windows).
+  - `restore` and `probe --seed` (its removal) use the same whole-queue write and the same rule. `restore` refuses before playing (exit 1, nothing changed) when the read shows `cap` or more queued songs or the saved songs plus the songs queued since the park would reach `cap`; after play it writes no queue (exit 1) when the read shows no non-queued entry after the last queued song. Refusing was chosen over restoring the saved songs and dropping later ones, which would delete songs the snapshot does not hold. `probe` without `--keep` seeds at most `cap - 1`. *Proof:* `tests/test_r62_restore_tail.py`.
 - **The login cookie stays out of the repo, the logs, argv and stdout.**
   - *Proof:* test greps captured output and the snapshot files for the cookie value of a fake session; `git grep sp_dc` finds only variable names.
 - **A private API change fails loud.** Any `SpotAPIError`, or a state that lacks a field the tool needs, exits non-zero naming the stage. No partial clear.
@@ -121,6 +122,11 @@ committed. The tool asserts the installed version equals the pin at start.
   restore passed a minute later. `restore` retries the set-queue step once, only on HTTP 403, after
   2 s, rebuilt from a fresh state read; it never resends play. What the 403 is, and whether 2 s is
   enough, is not measured (spotapi keeps the status, not the body).
+- Restoring a paused snapshot with play-then-pause played about 0.5 s (2026-11-30, Mac desktop app,
+  position 137462 -> 138027 ms). `restore` now sends the Connect `play` command with
+  `options.initially_paused` true for a paused snapshot (through spotapi's `Player.command`;
+  spotapi's `play` always sends it false), then pauses if the read shows it playing and seeks to
+  the exact saved position. Whether each device honours `initially_paused` is not measured.
 - Connect commands must be sent FROM this tool's own controller id: spotapi 2.1.0 defaults the
   source to the active device, and Spotify then answers HTTP 200 with an ack_id but never applies
   the command (measured on the owner's iPhone and on the Mac desktop app, 2026-11-25).

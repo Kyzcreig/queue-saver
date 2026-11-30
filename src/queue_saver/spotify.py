@@ -285,9 +285,31 @@ class SpotifyBackend:
     def select(self, device_id: str) -> None:
         self.player.select(device_id)
 
-    async def play(self, uri: str, *, track: str | None, position_ms: int) -> None:
+    async def play(self, uri: str, *, track: str | None, position_ms: int,
+                   paused: bool = False) -> None:
+        """Start ``uri`` (a context, or a song) at ``track`` / ``position_ms``.
+
+        ``paused=True`` loads it without starting playback. spotapi 2.1.0's ``Player.play`` always
+        sends the Connect ``play`` command with ``options.initially_paused`` false, so for a paused
+        start the same native command is sent through spotapi's public ``Player.command`` with
+        that option true (spotapi's play sends the same field, set to false). Whether every device
+        honours it is not measured; restore pauses and seeks afterwards in case one does not.
+        """
         self.log.append("play")
-        await self.player.play(uri, track=track, position_ms=position_ms)
+        if not paused:
+            await self.player.play(uri, track=track, position_ms=position_ms)
+            return
+        options: dict[str, Any] = {"initially_paused": True, "seek_to": position_ms}
+        if track is not None:
+            options["skip_to"] = {"track_uri": track}
+        await self.player.command(
+            "play",
+            context={"uri": uri, "url": f"context://{uri}", "metadata": {}},
+            # Same origin as spotapi's own play, so this differs from the live-tested command
+            # only in the paused option.
+            play_origin={"feature_identifier": "spotapi", "referrer_identifier": "spotapi"},
+            options=options,
+        )
 
     async def pause(self) -> None:
         self.log.append("pause")

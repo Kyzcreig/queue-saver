@@ -86,6 +86,29 @@ def queue_end_visible(st: PlayerState) -> bool:
     return last == -1 or any(t.provider != "queue" for t in nt[last + 1:])
 
 
+def restore_tail_problem(st: PlayerState, total: int, cap: int | None, *,
+                         end_check: bool = True) -> str | None:
+    """Why a whole-queue write could drop or not confirm songs, or None when it is safe.
+
+    ``total`` is how many queued songs the write would leave. ``set_queue`` replaces the whole
+    list from one read, and a read shows at most ``cap`` entries, queued songs first: the write is
+    safe only when the read shows fewer than ``cap`` queued songs, the result stays below ``cap``
+    (so a read after it shows where the queue ends), and (``end_check``) the read shows a
+    non-queued entry after the last queued one.
+    """
+    if total <= 0 and not queued(st):
+        return None
+    if cap is None:
+        return "read cap unknown"
+    if len(queued(st)) >= cap:
+        return f"{len(queued(st))} queued visible, read cap {cap}"
+    if total >= cap:
+        return f"the queue would hold {total} songs, a read shows at most {cap - 1} with its end"
+    if end_check and not queue_end_visible(st):
+        return "no song after the queued ones was shown"
+    return None
+
+
 def describe(st: PlayerState, raw: dict, out: Out) -> None:
     from .state import device_name
 
@@ -117,10 +140,15 @@ async def probe(sp: Any, out: Out, *, seed: int = 0, keep: bool = False) -> int:
         raise StageError("seed", StateError("no track URIs available to seed with"))
     need = max(0, seed - len(start))
     cap = getattr(sp, "queue_cap", None)
-    if cap is not None and len(start) + need > cap:
-        # Past the cap an add lands unseen, so it can be neither confirmed nor removed by uid.
-        out(f"note: seeding stops at the read cap ({cap} queued visible), not {seed}")
-        need = max(0, cap - len(start))
+    # Past the cap an add lands unseen, so it can be neither confirmed nor removed by uid. Without
+    # --keep the seeded songs are removed with a whole-queue write, which needs the queue's end in
+    # the read, so seeding then stops one below the cap.
+    limit = None if cap is None else (cap if keep else cap - 1)
+    if limit is not None and len(start) + need > limit:
+        out(f"note: seeding stops at the read cap ({cap} queued visible), not {seed}" if keep else
+            f"note: seeding stops at {limit} queued, one below the read cap ({cap}), so the "
+            f"removal can see where the queue ends; not {seed}")
+        need = max(0, limit - len(start))
     added: list[str] = []
     seed_error: StageError | None = None
     try:
@@ -149,6 +177,13 @@ async def probe(sp: Any, out: Out, *, seed: int = 0, keep: bool = False) -> int:
             f"{len(mine)} new queued items but this probe added {len(added)}; another client "
             "changed the queue, so nothing was removed"))
 
+    if mine and not queue_end_visible(st):
+        out(f"seed: remove added: nothing removed; the read does not show where the queue ends, "
+            f"so a whole-queue write could drop songs it cannot see. The {len(added)} songs this "
+            "probe added are still queued.")
+        if seed_error is not None:
+            raise seed_error
+        return 1
     with stage("seed: remove added"):
         if mine:
             mine_uids = {t.uid for t in mine}
@@ -288,11 +323,24 @@ def _refused(e: BaseException | None) -> bool:
     return type(e).__name__ == "HTTPError" and status in REFUSED_STATUS
 
 
+def _kept_since_park(st: PlayerState, want: list[str]) -> list[PlaybackTrack]:
+    """Queued entries restore keeps after the saved songs: never remove a queued song that is not
+    in the snapshot. One live occurrence per saved song is replaced; the rest (songs queued since
+    the park, local files) stay after them."""
+    need = Counter(want)
+    kept = []
+    for t in queued(st):
+        if is_real_track(t.uri) and need[t.uri] > 0:
+            need[t.uri] -= 1
+        else:
+            kept.append(t)
+    return kept
+
+
 async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | None = None,
                   position_tolerance_ms: int = 5000) -> int:
     with stage("load snapshot"):
         path, snap = load_snapshot(name)
-    out(f"restoring {path.name}: {snap.track.uri} @ {snap.position_ms}ms, {len(snap.queued)} queued")
 
     try:
         raw, st = await read_state(sp, need_active=device is None)
@@ -315,20 +363,39 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
             return 3
         sp.select(match[0].id)
 
+    want = [i.uri for i in snap.queued if is_real_track(i.uri)]
+    # Refuse before any write when the restored queue could not be confirmed by a read, or the
+    # live queue fills the read (its unseen tail would be replaced away). This runs before the
+    # "restoring" line, so the voice lane reads it as "nothing was restored". The end-of-queue
+    # check waits until after play: the context playing now may simply have nothing left.
+    since = _kept_since_park(st, want)
+    problem = (restore_tail_problem(st, len(want) + len(since), sp.queue_cap, end_check=False)
+               if want else None)  # nothing saved to queue: restore writes no queue at all
+    if problem:
+        out(f"restore refused: nothing changed; {len(want)} saved + {len(since)} queued since the "
+            f"park could not all be kept and checked ({problem}). Play or remove some queued songs, "
+            f"then restore again; the snapshot {path.name} is kept.")
+        return 1
+    out(f"restoring {path.name}: {snap.track.uri} @ {snap.position_ms}ms, {len(snap.queued)} queued")
+
     context_ok = True
     use_context = bool(snap.context_uri and not snap.context_uri.startswith("spotify:track:"))
     started = time.monotonic()
+    # A snapshot taken while paused is started paused, so no sound comes out (2026-11-30: play then
+    # pause played ~0.5 s, 137462 -> 138027 ms). A device that ignores it is paused and seeked below.
+    start_kw = {} if snap.is_playing else {"paused": True}
     with stage("play saved song"):
         try:
             if use_context:
-                await sp.play(snap.context_uri, track=snap.track.uri, position_ms=snap.position_ms)
+                await sp.play(snap.context_uri, track=snap.track.uri, position_ms=snap.position_ms,
+                              **start_kw)
             else:
-                await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms)
+                await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms, **start_kw)
         except Exception as e:  # context deleted or unplayable: fall back to the song itself
             context_ok = False
             out(f"context {snap.context_uri} could not be played ({type(e).__name__}); "
                 "restoring the song and the queued songs only")
-            await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms)
+            await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms, **start_kw)
 
     async def loaded_saved_song() -> PlayerState | None:
         st = None
@@ -347,7 +414,7 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
         out(f"context {snap.context_uri} loaded {st.track.uri if st and st.track else 'nothing'} "
             "instead of the saved song; restoring the song and the queued songs only")
         with stage("play saved song"):
-            await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms)
+            await sp.play(snap.track.uri, track=None, position_ms=snap.position_ms, **start_kw)
         st = await loaded_saved_song()
     if not st or not st.track or st.track.uri != snap.track.uri:
         raise StageError("play saved song", StateError("player did not load the saved song"))
@@ -355,7 +422,9 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
         with stage("pause"):
             await sp.pause()
             raw, st = await read_state(sp, need_active=False)  # position moved until the pause landed
-    if abs(st.position_ms - snap.position_ms) > position_tolerance_ms:
+    # Paused: put it back on the exact saved position (no sound, so a seek costs nothing).
+    if (st.position_ms != snap.position_ms if not snap.is_playing
+            else abs(st.position_ms - snap.position_ms) > position_tolerance_ms):
         with stage("seek"):
             await sp.seek(snap.position_ms)
 
@@ -365,8 +434,8 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
         if st.repeat_mode != snap.repeat:
             await sp.repeat(snap.repeat)
 
-    want = [i.uri for i in snap.queued if is_real_track(i.uri)]
     kept: list[PlaybackTrack] = []
+    refused = ""
     for attempt in range(1 + SET_QUEUE_RETRIES):
         try:
             with stage("set queue"):
@@ -374,18 +443,18 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
                 # so a retry is the same idempotent request against the state as it is now.
                 raw, st = await read_state(sp, need_active=False)
                 context_rest = [t for t in st.next_tracks if t.provider != "queue"]
-                # Never remove a queued song that is not in the snapshot: one live occurrence per
-                # saved song is replaced; the rest (songs queued since the park, local files) stay
-                # after them.
-                need = Counter(want)
-                kept = []
-                for t in queued(st):
-                    if is_real_track(t.uri) and need[t.uri] > 0:
-                        need[t.uri] -= 1
-                    else:
-                        kept.append(t)
+                kept = _kept_since_park(st, want)
                 if [t.uri for t in queued(st)] != [*want, *(t.uri for t in kept)]:
-                    await sp.set_queue([*want, *kept, *context_rest])
+                    # The write replaces the whole list from this read: never send it when the
+                    # read may hide part of the queue or the result could not be confirmed.
+                    problem = restore_tail_problem(st, len(want) + len(kept), sp.queue_cap)
+                    if problem:
+                        refused = (f"set queue: nothing written; the queue may be longer than what "
+                                   f"Spotify showed ({problem}). The queue was left as it is; "
+                                   f"the snapshot {path.name} is kept.")
+                        kept = []
+                    else:
+                        await sp.set_queue([*want, *kept, *context_rest])
             break
         except StageError as e:
             if attempt >= SET_QUEUE_RETRIES or not _refused(e.__cause__):
@@ -394,11 +463,15 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
             # restore run again a minute later passed. A refused request changed nothing.
             out(f"note: {e}; retrying once in {SET_QUEUE_RETRY_S:g} s")
             await asyncio.sleep(SET_QUEUE_RETRY_S)
+    if refused:
+        out(refused)
     extras = [t.uri for t in kept if is_real_track(t.uri)]
 
     got: list[str] = []
-    for _ in range(5):
+    for _ in range(1 if refused else 5):
         raw, st = await read_state(sp, need_active=False)
+        if refused:  # none of the saved songs were put back
+            break
         got = [t.uri for t in queued(st) if is_real_track(t.uri)][: len(want)]
         if got == want:
             break
@@ -411,7 +484,9 @@ async def restore(sp: Any, out: Out, *, name: str | None = None, device: str | N
     if extras:
         out(f"kept {len(extras)} song(s) queued since the park, after the restored ones: " + ", ".join(extras))
     problems = []
-    if got != want:
+    if refused:
+        problems.append("set queue: not written (queue end not confirmed)")
+    elif got != want:
         problems.append("set queue: queued songs differ from the snapshot")
     if not st or not st.track or st.track.uri != snap.track.uri:
         problems.append("play saved song: a different song is loaded")

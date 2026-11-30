@@ -152,6 +152,16 @@ def test_restore_still_restores_up_to_one_below_the_read_cap():
     assert "queued 40/40 in order: yes" in out
 
 
+def test_restore_of_no_queued_songs_is_not_refused_by_a_full_live_queue():
+    c = _cluster(0)
+    assert run(["park"], Live(c))[0] == 0  # nothing queued: nothing to put back
+    live = Live(_cluster(100, first=2000))
+    rc, out = run(["restore"], live)
+    assert rc == 0, out
+    assert "set_queue" not in live.log
+    assert _queued(live) == [T(2000 + i) for i in range(100)]
+
+
 def test_restore_tail_problem():
     from spotapi.models.playback import PlayerState
 
@@ -172,14 +182,15 @@ def test_restore_tail_problem():
 
 
 # ------------------------------------------------------------------ (1b) probe --seed removal
-def test_probe_seed_without_keep_stays_below_the_cap_so_its_removal_keeps_the_context():
-    """Seeding to exactly 80 filled the read: the removal then sent back only what it saw (no
-    context at all) and the 50 context songs were dropped."""
+def test_probe_seed_without_keep_stays_below_the_cap_so_its_removal_sees_the_queue_end():
+    """Seeding to exactly 80 filled the read (80 queued, no context), so the removal's whole-queue
+    write could not tell whether a song sat unseen after them. One below the cap, the read shows a
+    context song after the last queued one."""
     fb = Live(_cluster(0))
     rc, out = run(["probe", "--seed", "80"], fb)
     assert fb.log.count("add_to_queue") == 79, out
-    assert _queued(fb) == [] and len(_context(fb)) == 50
-    assert "restored: yes" in out
+    assert "seeding stops at 79 queued, one below the read cap (80)" in out
+    assert _queued(fb) == [] and "restored: yes" in out
     assert rc == 1  # 79 < 80 asked: the probe did not show 80
 
 
@@ -197,6 +208,7 @@ def test_probe_seed_keep_still_seeds_to_the_cap():
     rc, out = run(["probe", "--seed", "80", "--keep"], fb)
     assert rc == 0, out
     assert fb.log.count("add_to_queue") == 80
+    assert "seeding stops at the read cap" not in out
 
 
 # ------------------------------------------------------------------ (2) paused restore

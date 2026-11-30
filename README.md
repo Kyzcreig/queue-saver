@@ -37,6 +37,17 @@ queue-saver list                      # parked states
   the queued songs back in order, first; songs queued since the park stay, after them. With no active device it lists devices and exits 3 unless
   `--device NAME` is given. If the context no longer exists it restores the song and the queued
   songs and says so.
+- `restore`'s `set_queue` also replaces the whole queue from one read, so restore never writes a
+  queue it cannot confirm. Before it plays anything it refuses (exit 1, nothing changed, the
+  snapshot kept) when the read shows 80 or more queued songs, or when the saved songs plus the
+  songs queued since the park would reach 80 (a read after the write could not show the queue's
+  end). If the read taken after play shows no non-queued entry after the last queued song, it
+  writes no queue (exit 1, `queued 0/N in order: no`): the song is back, the queue is as it was.
+  Clear some queued songs and restore again.
+- A snapshot taken while paused is started paused (`initially_paused`), then put on the exact
+  saved position; a device that starts playing anyway is paused and seeked back to it.
+- `probe --seed N` without `--keep` seeds at most 79 (one below the read cap), so the read before
+  its removal shows where the queue ends; if it does not, it removes nothing and exits 1.
 - Snapshots: `~/.hermes/var/queue-saver/snapshots/<timestamp>.json` (override with `QS_STATE_DIR`).
 
 Exit codes: 0 ok, 1 check failed (e.g. read-back mismatch), 2 a named stage failed (any spotapi
